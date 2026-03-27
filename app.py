@@ -1,0 +1,611 @@
+from flask import Flask, render_template, send_from_directory, request, jsonify
+from flask_cors import CORS
+from pymongo import MongoClient
+import os
+from dotenv import load_dotenv
+from datetime import datetime
+
+from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError, OperationFailure
+import certifi
+
+# Load environment variables
+load_dotenv()
+
+from ml_model import predictor_model
+
+app = Flask(__name__, 
+            static_folder='static', 
+            template_folder='templets')
+CORS(app)
+
+# --- ROBUST DB FALLBACK ---
+import json
+import uuid
+
+class MockCollection:
+    def __init__(self, name, file_path):
+        self.name = name
+        self.file_path = file_path
+
+    def _load(self):
+        if not os.path.exists(self.file_path): return []
+        try:
+            with open(self.file_path, 'r') as f:
+                data = json.load(f)
+                return data.get(self.name, [])
+        except: return []
+
+    def _save(self, data_list):
+        all_data = {}
+        if os.path.exists(self.file_path):
+            try:
+                with open(self.file_path, 'r') as f: all_data = json.load(f)
+            except: pass
+        all_data[self.name] = data_list
+        with open(self.file_path, 'w') as f: json.dump(all_data, f, indent=4)
+
+    def find_one(self, query, projection=None):
+        data = self._load()
+        for item in data:
+            if all(item.get(k) == v for k, v in query.items()): return item
+        return None
+
+    def insert_one(self, doc):
+        data = self._load()
+        if '_id' not in doc: doc['_id'] = str(uuid.uuid4())
+        data.append(doc)
+        self._save(data)
+        return type('result', (), {'inserted_id': doc['_id']})()
+
+    def find(self, query):
+        data = self._load()
+        return [item for item in data if all(item.get(k) == v for k, v in query.items())]
+
+    def delete_one(self, query):
+        data = self._load()
+        for i, item in enumerate(data):
+            if all(item.get(k) == v for k, v in query.items()):
+                del data[i]
+                self._save(data)
+                return type('result', (), {'deleted_count': 1})()
+        return type('result', (), {'deleted_count': 0})()
+
+    def delete_many(self, query):
+        data = self._load()
+        initial_len = len(data)
+        data = [item for item in data if not all(item.get(k) == v for k, v in query.items())]
+        self._save(data)
+        return type('result', (), {'deleted_count': initial_len - len(data)})()
+
+class MockDatabase:
+    def __init__(self, file_path):
+        self.file_path = file_path
+    def __getitem__(self, coll_name):
+        return MockCollection(coll_name, self.file_path)
+
+# MongoDB Setup
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017/")
+DB_NAME = os.getenv("DB_NAME", "skilltrack_db")
+
+def get_db_safe():
+    if client is None:
+        return False
+    try:
+        # Fast ping
+        client.admin.command('ping')
+        return True
+    except:
+        return False
+
+# Initialize Client
+try:
+    client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000, tlsCAFile=certifi.where(), tlsInsecure=True)
+except Exception as e:
+    print(f">>> WARNING: Failed to initialize MongoDB client ({e})")
+    client = None
+
+# Select DB or Mock
+if get_db_safe():
+    print(">>> SUCCESS: Connected to MongoDB Atlas")
+    db = client[DB_NAME]
+else:
+    print(">>> WARNING: MongoDB Atlas unreachable. Auto-switching to local_db.json")
+    db = MockDatabase("local_db.json")
+
+users_col = db['users']
+tasks_col = db['tasks']
+sessions_col = db['sessions']
+scores_col = db['scores']
+badges_col = db['badges']
+
+def db_required(f):
+    from functools import wraps
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        # Even if Atlas comes back, we stick to what we initialized with for consistency during run
+        return f(*args, **kwargs)
+    return decorated_function
+
+# --- API ENDPOINTS ---
+
+@app.route('/api/signup', methods=['POST'])
+@db_required
+def api_signup():
+    data = request.json
+    name = data.get('name')
+    email = data.get('email')
+    password = data.get('password')
+
+    if not name or not email or not password:
+        return jsonify({"success": False, "message": "Missing required fields"}), 400
+
+    try:
+        if users_col.find_one({"email": email}):
+            return jsonify({"success": False, "message": "User already exists"}), 400
+
+        users_col.insert_one({
+            "name": name,
+            "email": email,
+            "password": password
+        })
+        return jsonify({"success": True, "message": "Account created successfully!"})
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
+
+@app.route('/api/signin', methods=['POST'])
+@db_required
+def api_signin():
+    data = request.json
+    email = data.get('email')
+    password = data.get('password')
+
+    try:
+        user = users_col.find_one({"email": email, "password": password})
+        if user:
+            # Don't send password back
+            user_data = {
+                "name": user['name'],
+                "email": user['email']
+            }
+            return jsonify({"success": True, "message": "Login successful", "user": user_data})
+        else:
+            return jsonify({"success": False, "message": "Invalid email or password"}), 401
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
+
+# --- TASK API ---
+tasks_col = db['tasks']
+
+@app.route('/api/tasks', methods=['GET'])
+@db_required
+def get_user_tasks():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({"success": False, "message": "Email is required"}), 400
+    
+    try:
+        tasks = list(tasks_col.find({"email": email}))
+        for t in tasks:
+            t['_id'] = str(t['_id']) # Convert ObjectId to string
+        return jsonify(tasks)
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
+
+@app.route('/api/tasks', methods=['POST'])
+@db_required
+def add_task():
+    data = request.json
+    if not data.get('email') or not data.get('title'):
+        return jsonify({"success": False, "message": "Missing fields"}), 400
+    
+    try:
+        data['created_at'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        result = tasks_col.insert_one(data)
+        data['_id'] = str(result.inserted_id)
+        return jsonify({"success": True, "message": "Task saved!", "task": data})
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
+
+@app.route('/api/tasks/<task_id>', methods=['DELETE'])
+@db_required
+def delete_task(task_id):
+    from bson.objectid import ObjectId
+    try:
+        result = tasks_col.delete_one({"_id": ObjectId(task_id)})
+        if result.deleted_count > 0:
+            return jsonify({"success": True, "message": "Task deleted"})
+        return jsonify({"success": False, "message": "Task not found"}), 404
+    except Exception as e:
+        return jsonify({"success": False, "message": "Invalid ID or database error"}), 400
+
+@app.route('/api/tasks', methods=['DELETE'])
+@db_required
+def clear_all_tasks():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({"success": False, "message": "Email is required"}), 400
+    try:
+        result = tasks_col.delete_many({"email": email})
+        return jsonify({"success": True, "message": f"Cleared {result.deleted_count} tasks"})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+# --- SESSION API ---
+sessions_col = db['sessions']
+
+@app.route('/api/sessions', methods=['GET'])
+@db_required
+def get_user_sessions():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({"success": False, "message": "Email is required"}), 400
+    
+    try:
+        sessions = list(sessions_col.find({"email": email}))
+        for s in sessions:
+            s['_id'] = str(s['_id'])
+        return jsonify(sessions)
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
+
+@app.route('/api/sessions', methods=['POST'])
+@db_required
+def add_session():
+    data = request.json
+    if not data.get('email') or not data.get('task'):
+        return jsonify({"success": False, "message": "Missing fields"}), 400
+    
+    try:
+        sessions_col.insert_one(data)
+        return jsonify({"success": True, "message": "Session saved!"})
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
+
+@app.route('/api/sessions', methods=['DELETE'])
+@db_required
+def clear_user_sessions():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({"success": False, "message": "Email is required"}), 400
+    
+    try:
+        sessions_col.delete_many({"email": email})
+        return jsonify({"success": True, "message": "Sessions cleared"})
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
+
+# --- SCORE API ---
+scores_col = db['scores']
+
+@app.route('/api/scores', methods=['GET'])
+@db_required
+def get_user_score():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({"success": False, "message": "Email is required"}), 400
+    try:
+        score_doc = scores_col.find_one({"email": email})
+        if score_doc:
+            return jsonify({"success": True, "score": score_doc.get('score', 0)})
+        return jsonify({"success": True, "score": 0})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+@app.route('/api/scores', methods=['POST'])
+@db_required
+def save_user_score():
+    data = request.json
+    email = data.get('email')
+    score = data.get('score')
+    if not email or score is None:
+        return jsonify({"success": False, "message": "Missing fields"}), 400
+    try:
+        # Use simple logic for Mock/Real compatibility
+        existing = scores_col.find_one({"email": email})
+        if existing:
+            scores_col.delete_one({"email": email})
+        scores_col.insert_one({"email": email, "score": score})
+        return jsonify({"success": True, "message": "Score saved!"})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+@app.route('/api/db-status')
+def get_db_status():
+    is_atlas = not isinstance(db, MockDatabase)
+    return jsonify({
+        "status": "Online" if is_atlas else "Offline (Local Sync Active)",
+        "type": "MongoDB Atlas" if is_atlas else "Local JSON Fallback"
+    })
+
+# --- BADGES API ---
+badges_col = db['badges']
+
+@app.route('/api/badges', methods=['GET'])
+@db_required
+def get_user_badges():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({"success": False, "message": "Email is required"}), 400
+    try:
+        user_badges = badges_col.find_one({"email": email})
+        if user_badges:
+            return jsonify({"success": True, "badges": user_badges.get('unlocked', [])})
+        return jsonify({"success": True, "badges": []})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+@app.route('/api/badges', methods=['POST'])
+@db_required
+def save_user_badges():
+    data = request.json
+    email = data.get('email')
+    unlocked = data.get('unlocked', []) # List of badge names
+    if not email:
+        return jsonify({"success": False, "message": "Missing email"}), 400
+    try:
+        existing = badges_col.find_one({"email": email})
+        if existing:
+            badges_col.delete_one({"email": email})
+        badges_col.insert_one({"email": email, "unlocked": unlocked})
+        return jsonify({"success": True, "message": "Badges synced!"})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+schedules_col = db['schedules']
+@app.route('/api/make-schedule', methods=['POST'])
+@db_required
+def make_schedule():
+    data = request.json
+    email = data.get('email')
+    free_start = data.get('free_start')  # format: "14:00"
+    free_end = data.get('free_end')
+
+    if not email or not free_start or not free_end:
+        return jsonify({"success": False, "message": "Missing fields"}), 400
+
+    tasks = list(tasks_col.find({"email": email}))
+
+    if not tasks:
+        return jsonify({"success": False, "message": "No tasks found"}), 400
+
+    # Sort by priority (1 = High)
+    tasks = sorted(tasks, key=lambda x: x.get('priority', 3))
+
+    from datetime import datetime, timedelta
+
+    current_time = datetime.strptime(free_start, "%H:%M")
+    end_time = datetime.strptime(free_end, "%H:%M")
+
+    schedule_list = []
+
+    for task in tasks:
+        duration = int(task.get('duration', 30))
+        task_duration = timedelta(minutes=duration)
+
+        if current_time + task_duration <= end_time:
+            schedule_list.append({
+                "task": task['title'],
+                "start": current_time.strftime("%H:%M"),
+                "end": (current_time + task_duration).strftime("%H:%M"),
+                "duration": duration,
+                "status": "Pending"
+            })
+            current_time += task_duration
+
+    # Save schedule
+    schedules_col.delete_many({"email": email})
+    schedules_col.insert_one({
+        "email": email,
+        "schedule": schedule_list
+    })
+
+    return jsonify({"success": True, "schedule": schedule_list})
+@app.route('/api/schedule', methods=['GET'])
+@db_required
+def get_schedule():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({"success": False, "message": "Email required"}), 400
+
+    schedule_doc = schedules_col.find_one({"email": email})
+
+    if not schedule_doc:
+        return jsonify({"success": True, "schedule": []})
+
+    return jsonify({"success": True, "schedule": schedule_doc.get("schedule", [])})
+@app.route('/api/start-session', methods=['POST'])
+@db_required
+def start_session():
+    data = request.json
+    email = data.get('email')
+    task = data.get('task')
+
+    if not email or not task:
+        return jsonify({"success": False, "message": "Missing fields"}), 400
+
+    sessions_col.insert_one({
+        "email": email,
+        "task": task,
+        "start_time": datetime.now().isoformat(),
+        "status": "Running"
+    })
+
+    return jsonify({"success": True, "message": "Session started"})
+@app.route('/api/end-session', methods=['POST'])
+@db_required
+def end_session():
+    data = request.json
+    email = data.get('email')
+    task = data.get('task')
+
+    if not email or not task:
+        return jsonify({"success": False, "message": "Missing fields"}), 400
+
+    session = sessions_col.find_one({"email": email, "task": task, "status": "Running"})
+
+    if not session:
+        return jsonify({"success": False, "message": "No active session found"}), 400
+
+    from datetime import datetime
+
+    start_time = datetime.fromisoformat(session['start_time'])
+    actual_minutes = (datetime.now() - start_time).total_seconds() / 60
+
+    # Find planned duration
+    schedule_doc = schedules_col.find_one({"email": email})
+    planned_minutes = 0
+
+    for item in schedule_doc.get("schedule", []):
+        if item['task'] == task:
+            planned_minutes = item['duration']
+            break
+
+    # Verification Rule (80% threshold)
+    status = "Valid" if actual_minutes >= planned_minutes * 0.8 else "Partial"
+
+    sessions_col.delete_one({"_id": session['_id']})
+
+    return jsonify({
+        "success": True,
+        "actual_minutes": round(actual_minutes, 2),
+        "status": status
+    })
+        
+
+# --- ML PREDICTION API ---
+@app.route('/api/predict_skill', methods=['GET'])
+@db_required
+def predict_skill():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({"success": False, "message": "Email required"}), 400
+
+    # 1. Fetch user sessions
+    sessions = list(sessions_col.find({"email": email}))
+    # local_db mock collection find might just return lists directly depending on how it's handled, but we cast to list safely.
+    total_focus_minutes = sum([int(s.get('minutes', 0)) for s in sessions if 'minutes' in s])
+    sessions_count = len([s for s in sessions if 'duration' in s])
+
+    # 2. Fetch tasks for completion rate
+    tasks = list(tasks_col.find({"email": email}))
+    total_tasks = len(tasks)
+    completed_tasks = len([t for t in tasks if t.get('status') == 'Completed'])
+    completion_rate = (completed_tasks / total_tasks * 100) if total_tasks > 0 else 0.0
+
+    # 3. Calculate streak (unique days)
+    unique_days = set([s.get('rawDate') for s in sessions if 'rawDate' in s])
+    streak_days = len(unique_days)
+
+    # 4. Predict
+    features = {
+        "completion_rate": completion_rate,
+        "focus_minutes": total_focus_minutes,
+        "sessions_count": sessions_count,
+        "streak_days": streak_days
+    }
+    
+    score = predictor_model.predict(features)
+    skill_level = predictor_model.evaluate_skill_level(score)
+
+    return jsonify({
+        "success": True, 
+        "score": score, 
+        "level": skill_level,
+        "metrics": features
+    })
+
+# --- CHAT / BOT API ---
+
+@app.route('/api/chat', methods=['POST'])
+@db_required
+def api_chat():
+    data = request.json
+    email = data.get('email')
+    message = data.get('message')
+
+    if not email or not message:
+        return jsonify({"success": False, "message": "Missing email or message"}), 400
+
+    try:
+        # Simple bot response logic for now
+        bot_response = f"I received your message: '{message}'. How can I help you improve your skills today?"
+
+        return jsonify({
+            "success": True, 
+            "response": bot_response,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        })
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+# --- PAGE ROUTES ---
+
+# Route for Landing Page
+@app.route('/')
+@app.route('/index.html')
+def index():
+    return render_template('index.html')
+
+# Route for Dashboard
+@app.route('/dashboard')
+@app.route('/dashboard.html')
+def dashboard():
+    return render_template('dashboard.html')
+
+# Route for Sign In
+@app.route('/signin')
+@app.route('/signin.html')
+def signin():
+    return render_template('signin.html')
+
+# Route for Sign Up
+@app.route('/signup')
+@app.route('/signup.html')
+def signup():
+    return render_template('signup.html')
+
+# Route for Add Task
+@app.route('/addtask')
+@app.route('/addtask.html')
+def addtask():
+    return render_template('addtask.html')
+
+
+# Route for Schedule page
+@app.route('/schedule')
+@app.route('/schedule.html')
+def schedule_page():
+    return render_template('schedule.html')
+
+# Route for Badges
+@app.route('/badges')
+@app.route('/badges.html')
+def badges():
+    return render_template('badges.html')
+
+# Route for Prediction
+@app.route('/prediction')
+@app.route('/prediction.html')
+def prediction():
+    return render_template('prediction.html')
+
+# Route for Report
+@app.route('/report')
+@app.route('/report.html')
+def report():
+    return render_template('report.html')
+
+# Route for Timer
+@app.route('/timer')
+@app.route('/timer.html')
+def timer():
+    return render_template('timer.html')
+
+# Serve static files explicitly if needed (Flask usually handles this automatically if folder is 'static')
+@app.route('/static/<path:filename>')
+def serve_static(filename):
+    return send_from_directory(app.static_folder, filename)
+
+if __name__ == '__main__':
+    # Using default port 5000
+    print("SkillTrackAI Backend starting...")
+    app.run(debug=True, port=5000)

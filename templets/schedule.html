@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Schedule | SkillTrackAI</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="dash">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="logo">
+          <span class="logo-icon">🕒</span><span class="logo-ai">🤖</span>
+        </div>
+        <div><h2>SkillTrackAI</h2><p>Time Skill Tracker</p></div>
+      </div>
+      <nav class="side-links">
+        <a href="dashboard.html">🏠 Dashboard</a>
+        <a href="addtask.html">📝 Tasks</a>
+        <a class="active" href="schedule.html">📅 Schedule</a>
+        <a href="timer.html">⏱️ Timer</a>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <div class="topbar centered">
+        <div><h1 class="page-title">My Schedule</h1><p class="page-sub">Your smart timetable</p></div>
+      </div>
+
+      <section class="dash-grid">
+        <div class="card big-card">
+          <div class="card-head centered">
+            <h2>📅 Today's Schedule</h2>
+          </div>
+
+          <div id="scheduleOutput" class="schedule-output" style="margin-top: 10px;">
+            <!-- schedule items will be injected by /static/script.js renderSchedule() -->
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/script.js"></script>
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      if (typeof renderSchedule === 'function') renderSchedule();
+    });
+  </script>
+</body>
+</html>
